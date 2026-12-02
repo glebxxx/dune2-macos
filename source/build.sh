@@ -2,8 +2,8 @@
 # Build the Dune Legacy engine with the Super Dune II macOS changes.
 #
 # Needs Xcode Command Line Tools and Homebrew. Builds for the architecture of this Mac.
-# Usage: scripts/build.sh [work dir]          (default: ./work)
-# Result: <work dir>/dunelegacy/build/src/dunelegacy; then run scripts/package.sh <work dir>/dunelegacy
+# Usage: source/build.sh [work dir]          (default: ./work)
+# Result: <work dir>/dunelegacy/build/src/dunelegacy; then run source/package.sh <work dir>/dunelegacy
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -55,7 +55,7 @@ if [ ! -d "$SRC/.git" ]; then
     for m in enet digestpp/digestpp rectpack2D libbinio/libbinio adplug/adplug; do
         git -C "$SRC" submodule update --init --quiet "external/$m"
     done
-    git -C "$SRC" apply "$REPO/patches/dunelegacy-macos.patch"
+    git -C "$SRC" apply "$REPO/source/dunelegacy-macos.patch"
 fi
 
 cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
