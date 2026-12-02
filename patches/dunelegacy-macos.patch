@@ -1,0 +1,655 @@
+diff --git a/include/DataTypes.h b/include/DataTypes.h
+index cbd5463..0d9d221 100644
+--- a/include/DataTypes.h
++++ b/include/DataTypes.h
+@@ -241,6 +241,7 @@ public:
+         int height;
+         bool frameLimit;
+         int preferredZoomLevel;
++        int uiHeight;
+         std::string scaler;
+         bool rotateUnitGraphics;
+         std::string renderer;
+diff --git a/include/GUI/GUIStyle.h b/include/GUI/GUIStyle.h
+index 9b026cb..12f5c6f 100644
+--- a/include/GUI/GUIStyle.h
++++ b/include/GUI/GUIStyle.h
+@@ -112,6 +112,13 @@ public:
+      */
+     virtual void setLogicalSize(SDL_Renderer* renderer, int physical_width, int physical_height);
+ 
++    /**
++        Fix the logical height of the UI. When positive, setLogicalSize() scales the UI to
++        this height, so it grows proportionally with the window; when 0, getScale() is used.
++        \param height   the logical height in pixels, or 0
++     */
++    void setLogicalHeight(int height) noexcept { logical_height_ = height > 0 ? height : 0; }
++
+     /**
+         Returns the minimum size of a label with this text
+         \param  text    The text for the label
+@@ -386,6 +393,7 @@ private:
+     float zoom_         = 1.f;
+     float dpi_ratio_    = 1.f;
+     float actual_scale_ = 1.f;
++    int logical_height_ = 0;
+ };
+ 
+ #endif // GUISTYLE_H
+diff --git a/include/Menu/CustomGamePlayers.h b/include/Menu/CustomGamePlayers.h
+index b21004d..1007c1f 100644
+--- a/include/Menu/CustomGamePlayers.h
++++ b/include/Menu/CustomGamePlayers.h
+@@ -78,6 +78,7 @@ private:
+     bool isBoundedHouseOnMap(HOUSETYPE houseID);
+ 
+     void checkPlayerBoxes();
++    void autoAssignSlots();
+     void addAllPlayersToGameInitSettings();
+     static bool
+     addPlayerToHouseInfo(GameInitSettings::HouseInfo& newHouseInfo, int player, const std::string& playername);
+diff --git a/include/Menu/SinglePlayerSkirmishMenu.h b/include/Menu/SinglePlayerSkirmishMenu.h
+index c6e21d9..979219b 100644
+--- a/include/Menu/SinglePlayerSkirmishMenu.h
++++ b/include/Menu/SinglePlayerSkirmishMenu.h
+@@ -28,6 +28,10 @@
+ #include <GUI/VBox.h>
+ #include <GUI/dune/DigitsCounter.h>
+ 
++#include <DataTypes.h>
++
++#include <vector>
++
+ class SinglePlayerSkirmishMenu final : public MainMenuBase {
+     using parent = MainMenuBase;
+ 
+@@ -48,6 +52,8 @@ private:
+ 
+     void updateHouseChoice();
+ 
++    [[nodiscard]] int getMaxHouseChoiceScrollPos() const;
++
+     InvisibleButton house1Button;
+     PictureLabel house1Picture;
+     PictureLabel house1SelectedPicture;
+@@ -76,8 +82,10 @@ private:
+     PictureLabel duneLegacy;
+     PictureLabel buttonBorder;
+ 
++    std::vector<HOUSETYPE> houses; ///< the houses offered for choice, in display order
++
+     int currentHouseChoiceScrollPos = 0;
+-    int selectedButton              = 1;
++    int selectedButton              = 0;
+     int mission                     = 1;
+ };
+ 
+diff --git a/include/View/PublishedFrameBuilder.h b/include/View/PublishedFrameBuilder.h
+index 1a5036e..cb3635d 100644
+--- a/include/View/PublishedFrameBuilder.h
++++ b/include/View/PublishedFrameBuilder.h
+@@ -29,7 +29,7 @@ class Game;
+ /// Call buildFrame() once per tick after the simulation update completes.
+ class PublishedFrameBuilder {
+ public:
+-    PublishedFrameBuilder()  = default;
++    PublishedFrameBuilder();
+     ~PublishedFrameBuilder() = default;
+ 
+     PublishedFrameBuilder(const PublishedFrameBuilder&)            = delete;
+@@ -45,8 +45,9 @@ public:
+     void buildFrame(const Game& game);
+ 
+     /// Returns the most recently built frame.
+-    /// Valid after the first call to buildFrame(); the reference is stable for
+-    /// the lifetime of this builder.
++    /// Always has one PlayerView per house ID (zeroed until the first
++    /// buildFrame(), since the main loop draws once before the first tick);
++    /// the reference is stable for the lifetime of this builder.
+     [[nodiscard]] const PublishedFrame& getLatestFrame() const noexcept { return frame_; }
+ 
+ private:
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 43aab68..47ab465 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -164,6 +164,7 @@ if(DUNE_CRT_HEAP_DEBUG)
+ endif()
+ 
+ include(CheckIncludeFile)
++include(CheckIncludeFileCXX)
+ 
+ CHECK_INCLUDE_FILE_CXX(cxxabi.h, HAVE_CXXABI_H)
+ 
+diff --git a/src/FileClasses/DuneConfig.cpp b/src/FileClasses/DuneConfig.cpp
+index 71cdf53..9e0f4d8 100644
+--- a/src/FileClasses/DuneConfig.cpp
++++ b/src/FileClasses/DuneConfig.cpp
+@@ -86,6 +86,7 @@ void createDefaultConfigFile(std::filesystem::path configfilepath, const std::st
+                                 "Fullscreen = true\n"
+                                 "FrameLimit = true           # Limit the frame rate to save energy?\n"
+                                 "Preferred Zoom Level = 1    # 0 = no zooming, 1 = 2x, 2 = 3x\n"
++                                "UI Height = 720             # Height of the user interface; it is scaled proportionally to fill the window (0 = scale by display DPI)\n"
+                                 "Scaler = ScaleHD            # Scaler to use: ScaleHD = apply manual drawn mask to upscale, Scale2x = smooth edges, ScaleNN = nearest neighbour, \n"
+                                 "RotateUnitGraphics = false  # Freely rotate unit graphics, e.g. carryall graphics\n"
+                                 "\n"
+diff --git a/src/FileClasses/TextManager.cpp b/src/FileClasses/TextManager.cpp
+index 431b21a..c34eaf9 100644
+--- a/src/FileClasses/TextManager.cpp
++++ b/src/FileClasses/TextManager.cpp
+@@ -568,11 +568,18 @@ std::string_view TextManager::postProcessString(std::string_view unprocessedStri
+ 
+         const IndexedTextFile* pIndexedTextFile = iter->second.get();
+ 
+-        if (commands[0].compare(0, 5, "DUNE.") && index >= 281 && pIndexedTextFile->getNumStrings() == 335) {
++        if (commands[0].compare(0, 5, "DUNE.") == 0 && index >= 279 && pIndexedTextFile->getNumStrings() == 335) {
+ 
+-            // Dune II 1.0 has 2 titles less
++            // Dune II 1.0 has 2 titles less: its top ranks are "Scourge of Dune" (279) and "Ruler of Arrakis" (280)
++            // instead of "Warlord", "Chief Warlord", "Ruler of Arrakis" and "Emperor" (279-282)
+ 
+-            index = std::max(281, index - 2);
++            if (index >= 283) {
++                index -= 2;
++            } else if (index >= 281) {
++                index = 280;
++            } else {
++                index = 279;
++            }
+         }
+ 
+         std::unordered_map<std::string, std::string> mapping;
+diff --git a/src/GUI/GUIStyle.cpp b/src/GUI/GUIStyle.cpp
+index f5003df..de81720 100644
+--- a/src/GUI/GUIStyle.cpp
++++ b/src/GUI/GUIStyle.cpp
+@@ -47,7 +47,9 @@ auto scale_xy(float scale, int x, int y) {
+ } // namespace
+ 
+ void GUIStyle::setLogicalSize(SDL_Renderer* renderer, int physical_width, int physical_height) {
+-    auto scale = getScale();
++    auto scale = logical_height_ > 0 && physical_height > 0
++                   ? static_cast<float>(physical_height) / static_cast<float>(logical_height_)
++                   : getScale();
+ 
+     auto scale_inverse = 1.f / scale;
+ 
+diff --git a/src/Game.cpp b/src/Game.cpp
+index 20d5504..bb03095 100644
+--- a/src/Game.cpp
++++ b/src/Game.cpp
+@@ -171,10 +171,31 @@ void Game::initGame(const GameInitSettings& newGameInitSettings) {
+                 techLevel = ((gameInitSettings_.getMission() + 1) / 3) + 1;
+             }
+ 
++            // The map loader sets these when it finds the local player's house; don't let a previous game's values
++            // hide a scenario that has no section for the chosen house.
++            dune::globals::pLocalHouse  = nullptr;
++            dune::globals::pLocalPlayer = nullptr;
++
+             INIMapLoader loader{this, gameInitSettings_.getFilename(), gameInitSettings_.getFiledata()};
+ 
+             map_ = loader.load();
+ 
++            // Games without a human player (e.g. headless simulations) legitimately have no local house.
++            const auto hasHumanPlayer = std::ranges::any_of(gameInitSettings_.getHouseInfoList(), [](const auto& house) {
++                return std::ranges::any_of(house.playerInfoList,
++                                           [](const auto& player) { return player.playerClass == HUMANPLAYERCLASS; });
++            });
++
++            if (hasHumanPlayer && dune::globals::pLocalHouse == nullptr) {
++                const auto houseID = static_cast<int>(gameInitSettings_.getHouseID());
++                const auto house   = (houseID >= 0 && houseID < NUM_HOUSES)
++                                       ? "house " + getHouseNameByNumber(gameInitSettings_.getHouseID())
++                                       : std::string{"your house"};
++
++                throw dune_exception<std::runtime_error>(
++                    "The scenario '{}' has no section for {}!", gameInitSettings_.getFilename().string(), house);
++            }
++
+             dune::globals::currentGameMap = map_.get();
+ 
+             if (!bReplay_ && gameInitSettings_.getGameType() != GameType::CustomGame
+diff --git a/src/GameInput.cpp b/src/GameInput.cpp
+index 1e488af..2daa143 100644
+--- a/src/GameInput.cpp
++++ b/src/GameInput.cpp
+@@ -36,6 +36,7 @@
+ #include <SoundPlayer.h>
+ #include <misc/dune_sdl.h>
+ #include <misc/md5.h>
++#include <misc/DrawingRectHelper.h>
+ #include <players/HumanPlayer.h>
+ #include <sand.h>
+ #include <structures/BuilderBase.h>
+@@ -75,10 +76,11 @@ void Game::doInput(const GameContext& context, SDL_Event& event) {
+     if (event.type == SDL_EVENT_MOUSE_MOTION) {
+         const SDL_MouseMotionEvent* mouse = &event.motion;
+ 
+-        const auto& video = dune::globals::settings.video;
++        // clamp to the logical UI size: the configured window size can be smaller (e.g. 800x600 at UI Height 720)
++        const auto renderer_size = getRendererSize();
+ 
+-        dune::globals::drawnMouseX = std::max(0, std::min(static_cast<int>(mouse->x), video.width - 1));
+-        dune::globals::drawnMouseY = std::max(0, std::min(static_cast<int>(mouse->y), video.height - 1));
++        dune::globals::drawnMouseX = std::max(0, std::min(static_cast<int>(mouse->x), renderer_size.w - 1));
++        dune::globals::drawnMouseY = std::max(0, std::min(static_cast<int>(mouse->y), renderer_size.h - 1));
+     }
+ 
+     if (uiController_.getInGameMenu() != nullptr) {
+diff --git a/src/MainConfig.cpp b/src/MainConfig.cpp
+index de6349e..09c24b7 100644
+--- a/src/MainConfig.cpp
++++ b/src/MainConfig.cpp
+@@ -99,6 +99,7 @@ void load_settings(const INIFile& myINIFile) {
+     settings.video.fullscreen          = myINIFile.getBoolValue("Video", "Fullscreen", false);
+     settings.video.frameLimit          = myINIFile.getBoolValue("Video", "FrameLimit", true);
+     settings.video.preferredZoomLevel  = myINIFile.getIntValue("Video", "Preferred Zoom Level", 0);
++    settings.video.uiHeight            = myINIFile.getIntValue("Video", "UI Height", 720);
+     settings.video.scaler              = myINIFile.getStringValue("Video", "Scaler", "ScaleHD");
+     settings.video.rotateUnitGraphics  = myINIFile.getBoolValue("Video", "RotateUnitGraphics", false);
+     settings.video.renderer            = myINIFile.getStringValue("Video", "Renderer", "default");
+@@ -210,9 +211,6 @@ bool configure_game(int argc, char* argv[], bool bFirstInit, int currentDisplayI
+             const SDL_DisplayMode* displayMode = SDL_GetDesktopDisplayMode(displayID);
+ 
+             if (displayMode) {
+-                const auto factor = getLogicalToPhysicalResolutionFactor(displayMode->w, displayMode->h);
+-                GUIStyle::getInstance().setZoom(static_cast<float>(factor));
+-
+                 settings.video.physicalWidth  = displayMode->w;
+                 settings.video.physicalHeight = displayMode->h;
+                 settings.video.width          = displayMode->w;
+diff --git a/src/MainVideo.cpp b/src/MainVideo.cpp
+index 714cf74..a1d90b8 100644
+--- a/src/MainVideo.cpp
++++ b/src/MainVideo.cpp
+@@ -215,6 +215,9 @@ void setVideoMode(int displayIndex) {
+     if (!renderer)
+         THROW(sdl_error, "Unable to create renderer: {}!", SDL_GetError());
+ 
++    // the graphics are drawn several times larger than their pixels (UI scale): keep the pixel art crisp
++    SDL_SetDefaultTextureScaleMode(renderer.get(), SDL_SCALEMODE_PIXELART);
++
+     { // Scope
+         const char* rendererName = SDL_GetRendererName(renderer.get());
+         if (rendererName) {
+diff --git a/src/MapEditor/MapEditorInput.cpp b/src/MapEditor/MapEditorInput.cpp
+index d023387..35072af 100644
+--- a/src/MapEditor/MapEditorInput.cpp
++++ b/src/MapEditor/MapEditorInput.cpp
+@@ -23,6 +23,7 @@
+ #include <Menu/MenuBase.h>
+ 
+ #include <misc/Fullscreen.h>
++#include <misc/DrawingRectHelper.h>
+ 
+ #include <ScreenBorder.h>
+ #include <globals.h>
+@@ -33,15 +34,18 @@ void MapEditor::processInput(MenuBase::event_handler_type handler) {
+     auto* const screenborder = dune::globals::screenborder.get();
+ 
+     while (SDL_PollEvent(&event)) {
++        // SDL3: mouse coordinates arrive in window space; the editor is laid out in render logical space
++        if (auto* const renderer = dune::globals::renderer.get())
++            SDL_ConvertEventToRenderCoordinates(renderer, &event);
+ 
+         // first of all update mouse
+         if (event.type == SDL_EVENT_MOUSE_MOTION) {
+             const auto& mouse = event.motion;
+ 
+-            const auto& video = dune::globals::settings.video;
++            const auto renderer_size = getRendererSize();
+ 
+-            dune::globals::drawnMouseX = std::max(0, std::min(static_cast<int>(mouse.x), video.width - 1));
+-            dune::globals::drawnMouseY = std::max(0, std::min(static_cast<int>(mouse.y), video.height - 1));
++            dune::globals::drawnMouseX = std::max(0, std::min(static_cast<int>(mouse.x), renderer_size.w - 1));
++            dune::globals::drawnMouseY = std::max(0, std::min(static_cast<int>(mouse.y), renderer_size.h - 1));
+         }
+ 
+         if (pInterface_->hasChildWindow()) {
+diff --git a/src/Menu/CustomGamePlayers.cpp b/src/Menu/CustomGamePlayers.cpp
+index 85ec709..ea01911 100644
+--- a/src/Menu/CustomGamePlayers.cpp
++++ b/src/Menu/CustomGamePlayers.cpp
+@@ -30,6 +30,8 @@
+ 
+ #include <players/PlayerFactory.h>
+ 
++#include <optional>
++
+ #include <misc/FileSystem.h>
+ #include <misc/IMemoryStream.h>
+ #include <misc/draw_util.h>
+@@ -417,6 +419,12 @@ CustomGamePlayers::CustomGamePlayers(GameInitSettings newGameInitSettings, bool
+         }
+     }
+ 
++    // a new game: give every slot a house and every open slot an AI player, so the host can start right away;
++    // players who join later take over an AI slot (see getChangeEventListForNewPlayer())
++    if (bServer && !bLoadMultiplayer) {
++        autoAssignSlots();
++    }
++
+     if (auto* const network_manager = dune::globals::pNetworkManager.get()) {
+         if (bServer) {
+             network_manager->startServer(bLANServer,
+@@ -753,6 +761,54 @@ void CustomGamePlayers::onNext() {
+     }
+ }
+ 
++void CustomGamePlayers::autoAssignSlots() {
++    const auto findEntry = [](const DropDownBox& dropDownBox, int data) -> std::optional<size_t> {
++        for (size_t i = 0; i < dropDownBox.getNumEntries(); i++) {
++            if (dropDownBox.getEntryIntData(i) == data)
++                return i;
++        }
++        return std::nullopt;
++    };
++
++    // the Super Dune II houses first, then the original ones
++    static constexpr std::array preferredHouses{HOUSETYPE::HOUSE_FREMEN,   HOUSETYPE::HOUSE_MERCENARY,
++                                                HOUSETYPE::HOUSE_SARDAUKAR, HOUSETYPE::HOUSE_ATREIDES,
++                                                HOUSETYPE::HOUSE_ORDOS,     HOUSETYPE::HOUSE_HARKONNEN};
++
++    for (int i = 0; i < numHouses; i++) {
++        auto& houseDropDown = houseInfo[i].houseDropDown;
++
++        if (houseDropDown.getSelectedEntryIntData() != static_cast<int>(HOUSETYPE::HOUSE_INVALID))
++            continue;
++
++        // a slot's list only offers houses no other slot has taken and that the map's bound houses allow
++        for (const auto house : preferredHouses) {
++            if (const auto entry = findEntry(houseDropDown, static_cast<int>(house))) {
++                houseDropDown.setSelectedItem(*entry);
++                onChangeHousesDropDownBoxes(false, i);
++                break;
++            }
++        }
++    }
++
++    auto aiIndex = PlayerFactory::getIndexByPlayerClass(dune::globals::settings.ai.campaignAI);
++    if (aiIndex < 1)
++        aiIndex = 1; // the first entry after the human player
++
++    for (int i = 0; i < numHouses; i++) {
++        auto& playerDropDown = houseInfo[i].player1DropDown;
++
++        if (playerDropDown.getSelectedEntryIntData() != PLAYER_OPEN)
++            continue;
++
++        if (const auto entry = findEntry(playerDropDown, aiIndex))
++            playerDropDown.setSelectedItem(*entry);
++    }
++
++    onChangeHousesDropDownBoxes(false);
++    checkPlayerBoxes();
++}
++
+ void CustomGamePlayers::addAllPlayersToGameInitSettings() {
+     gameInitSettings.clearHouseInfo();
+ 
+diff --git a/src/Menu/SinglePlayerMenu.cpp b/src/Menu/SinglePlayerMenu.cpp
+index 59970f3..1f2f707 100644
+--- a/src/Menu/SinglePlayerMenu.cpp
++++ b/src/Menu/SinglePlayerMenu.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <FileClasses/GFXManager.h>
+ #include <FileClasses/TextManager.h>
++#include <FileClasses/music/MusicPlayer.h>
+ 
+ #include <misc/exceptions.h>
+ #include <misc/fnkdat.h>
+@@ -125,7 +126,16 @@ void SinglePlayerMenu::onCampaign() {
+         }
+     });
+ 
+-    startSinglePlayerGame(init, [&](const auto& e) { doInput(e); });
++    try {
++        startSinglePlayerGame(init, [&](const auto& e) { doInput(e); });
++    } catch (std::exception& e) {
++        // most probably the installed data has no campaign for this house (e.g. Super Dune II data)
++        if (auto* const music_player = dune::globals::musicPlayer.get())
++            music_player->changeMusic(MUSIC_MENU); // creating the game already switched to in-game music
++
++        openWindow(MsgBox::create(std::string{e.what()}));
++        return;
++    }
+ 
+     quit();
+ }
+diff --git a/src/Menu/SinglePlayerSkirmishMenu.cpp b/src/Menu/SinglePlayerSkirmishMenu.cpp
+index cab121a..91cd70b 100644
+--- a/src/Menu/SinglePlayerSkirmishMenu.cpp
++++ b/src/Menu/SinglePlayerSkirmishMenu.cpp
+@@ -19,14 +19,20 @@
+ 
+ #include <globals.h>
+ 
++#include <FileClasses/FileManager.h>
+ #include <FileClasses/GFXManager.h>
+ #include <FileClasses/TextManager.h>
++#include <FileClasses/music/MusicPlayer.h>
+ 
+ #include <GameInitSettings.h>
+ #include <sand.h>
+ 
++#include "GUI/MsgBox.h"
+ #include "GUI/Spacer.h"
+ 
++#include <algorithm>
++#include <iterator>
++
+ namespace {
+ constexpr std::array houseOrder = {HOUSETYPE::HOUSE_ATREIDES,
+                                    HOUSETYPE::HOUSE_ORDOS,
+@@ -73,6 +79,15 @@ SinglePlayerSkirmishMenu::SinglePlayerSkirmishMenu() {
+ 
+     // set up house choice
+ 
++    // only offer the houses the installed data has scenarios for (e.g. Super Dune II has no Atreides, Ordos or
++    // Harkonnen ones)
++    std::ranges::copy_if(houseOrder, std::back_inserter(houses), [](const auto house) {
++        return dune::globals::pFileManager->exists(
++            fmt::format("SCEN{}001.INI", dune::globals::houseChar[static_cast<int>(house)]));
++    });
++    if (houses.empty())
++        houses.assign(houseOrder.begin(), houseOrder.end());
++
+     const auto* pHouseSelect = gfx->getUIGraphic(UI_HouseSelect);
+     auto dest                = calcAlignedDrawingRect(pHouseSelect);
+     dest.y                   = dest.y - getHeight(pHouseSelect) / 2 + 10;
+@@ -116,12 +131,13 @@ SinglePlayerSkirmishMenu::SinglePlayerSkirmishMenu() {
+     const auto* const pArrowRightHighlight = gfx->getUIGraphic(UI_Herald_ArrowRightHighlight);
+     houseRightButton.setTextures(pArrowRight, pArrowRight, pArrowRightHighlight);
+     houseRightButton.setOnClick([&] { onHouseRight(); });
++    houseRightButton.setVisible(currentHouseChoiceScrollPos < getMaxHouseChoiceScrollPos());
+     houseChoiceContainer.addWidget(
+         &houseRightButton, Point(houseChoiceContainer.getSize().x / 2 + 85, 160), getTextureSize(pArrowRight));
+ 
+     updateHouseChoice();
+ 
+-    onSelectHouseButton(1);
++    onSelectHouseButton(0);
+ 
+     // setup +/- Buttons to select mission
+ 
+@@ -154,7 +170,7 @@ SinglePlayerSkirmishMenu::SinglePlayerSkirmishMenu() {
+ SinglePlayerSkirmishMenu::~SinglePlayerSkirmishMenu() = default;
+ 
+ void SinglePlayerSkirmishMenu::onStart() {
+-    const auto houseChoice = houseOrder[(currentHouseChoiceScrollPos + selectedButton) % houseOrder.size()];
++    const auto houseChoice = houses[(currentHouseChoiceScrollPos + selectedButton) % houses.size()];
+ 
+     const auto& settings = dune::globals::settings;
+ 
+@@ -172,7 +188,16 @@ void SinglePlayerSkirmishMenu::onStart() {
+         }
+     }
+ 
+-    startSinglePlayerGame(init, [&](const auto& e) { doInput(e); });
++    try {
++        startSinglePlayerGame(init, [&](const auto& e) { doInput(e); });
++    } catch (std::exception& e) {
++        // most probably the installed data has no scenario for this house and mission
++        if (auto* const music_player = dune::globals::musicPlayer.get())
++            music_player->changeMusic(MUSIC_MENU); // creating the game already switched to in-game music
++
++        openWindow(MsgBox::create(std::string{e.what()}));
++        return;
++    }
+ 
+     quit();
+ }
+@@ -184,17 +209,24 @@ void SinglePlayerSkirmishMenu::onCancel() {
+ void SinglePlayerSkirmishMenu::onSelectHouseButton(int button) {
+     selectedButton = button;
+ 
+-    house1Button.setEnabled(selectedButton != 0);
+-    house2Button.setEnabled(selectedButton != 1);
+-    house3Button.setEnabled(selectedButton != 2);
++    // with fewer than three houses to choose from the remaining slots stay empty
++    const auto numHouses = std::ssize(houses);
++
++    house1Button.setVisible(numHouses > 0);
++    house2Button.setVisible(numHouses > 1);
++    house3Button.setVisible(numHouses > 2);
+ 
+-    house1Picture.setVisible(selectedButton != 0);
+-    house2Picture.setVisible(selectedButton != 1);
+-    house3Picture.setVisible(selectedButton != 2);
++    house1Button.setEnabled(numHouses > 0 && selectedButton != 0);
++    house2Button.setEnabled(numHouses > 1 && selectedButton != 1);
++    house3Button.setEnabled(numHouses > 2 && selectedButton != 2);
+ 
+-    house1SelectedPicture.setVisible(selectedButton == 0);
+-    house2SelectedPicture.setVisible(selectedButton == 1);
+-    house3SelectedPicture.setVisible(selectedButton == 2);
++    house1Picture.setVisible(numHouses > 0 && selectedButton != 0);
++    house2Picture.setVisible(numHouses > 1 && selectedButton != 1);
++    house3Picture.setVisible(numHouses > 2 && selectedButton != 2);
++
++    house1SelectedPicture.setVisible(numHouses > 0 && selectedButton == 0);
++    house2SelectedPicture.setVisible(numHouses > 1 && selectedButton == 1);
++    house3SelectedPicture.setVisible(numHouses > 2 && selectedButton == 2);
+ }
+ 
+ void SinglePlayerSkirmishMenu::onHouseLeft() {
+@@ -210,14 +242,14 @@ void SinglePlayerSkirmishMenu::onHouseLeft() {
+ }
+ 
+ void SinglePlayerSkirmishMenu::onHouseRight() {
+-    if (currentHouseChoiceScrollPos < 3) {
++    if (currentHouseChoiceScrollPos < getMaxHouseChoiceScrollPos()) {
+         currentHouseChoiceScrollPos++;
+         selectedButton--;
+         onSelectHouseButton(selectedButton);
+         updateHouseChoice();
+ 
+         houseLeftButton.setVisible(true);
+-        houseRightButton.setVisible(currentHouseChoiceScrollPos < 3);
++        houseRightButton.setVisible(currentHouseChoiceScrollPos < getMaxHouseChoiceScrollPos());
+     }
+ }
+ 
+@@ -240,15 +272,25 @@ void SinglePlayerSkirmishMenu::onMissionDecrement() {
+ void SinglePlayerSkirmishMenu::updateHouseChoice() {
+     const auto* const gfx = dune::globals::pGFXManager.get();
+ 
++    const auto setHouseTextures = [&](PictureLabel& picture, PictureLabel& selectedPicture, int slot) {
++        const auto index = currentHouseChoiceScrollPos + slot;
++        if (index >= std::ssize(houses))
++            return; // empty slot, hidden by onSelectHouseButton()
++
++        picture.setTexture(gfx->getUIGraphic(UI_Herald_Grey, houses[index]));
++        selectedPicture.setTexture(gfx->getUIGraphic(UI_Herald_Colored, houses[index]));
++    };
++
+     // House1 button
+-    house1Picture.setTexture(gfx->getUIGraphic(UI_Herald_Grey, houseOrder[currentHouseChoiceScrollPos + 0]));
+-    house1SelectedPicture.setTexture(gfx->getUIGraphic(UI_Herald_Colored, houseOrder[currentHouseChoiceScrollPos + 0]));
++    setHouseTextures(house1Picture, house1SelectedPicture, 0);
+ 
+     // House2 button
+-    house2Picture.setTexture(gfx->getUIGraphic(UI_Herald_Grey, houseOrder[currentHouseChoiceScrollPos + 1]));
+-    house2SelectedPicture.setTexture(gfx->getUIGraphic(UI_Herald_Colored, houseOrder[currentHouseChoiceScrollPos + 1]));
++    setHouseTextures(house2Picture, house2SelectedPicture, 1);
+ 
+     // House3 button
+-    house3Picture.setTexture(gfx->getUIGraphic(UI_Herald_Grey, houseOrder[currentHouseChoiceScrollPos + 2]));
+-    house3SelectedPicture.setTexture(gfx->getUIGraphic(UI_Herald_Colored, houseOrder[currentHouseChoiceScrollPos + 2]));
++    setHouseTextures(house3Picture, house3SelectedPicture, 2);
++}
++
++int SinglePlayerSkirmishMenu::getMaxHouseChoiceScrollPos() const {
++    return std::max(static_cast<int>(houses.size()) - 3, 0);
+ }
+diff --git a/src/View/PublishedFrameBuilder.cpp b/src/View/PublishedFrameBuilder.cpp
+index 0e58559..6010039 100644
+--- a/src/View/PublishedFrameBuilder.cpp
++++ b/src/View/PublishedFrameBuilder.cpp
+@@ -25,19 +25,20 @@
+ #include <structures/StructureBase.h>
+ #include <units/UnitBase.h>
+ 
++PublishedFrameBuilder::PublishedFrameBuilder() {
++    // One-time setup: allocate one PlayerView slot per possible house ID so
++    // every slot can be addressed by index for the lifetime of the builder,
++    // including before the first buildFrame() (the main loop draws first).
++    frame_.playerViews.resize(NUM_HOUSES);
++    for (auto i = 0; i < NUM_HOUSES; ++i)
++        frame_.playerViews[static_cast<size_t>(i)].playerHouse = static_cast<HOUSETYPE>(i);
++}
++
+ void PublishedFrameBuilder::buildFrame(const Game& game) {
+     // Lightweight reset: clears tick and each PlayerView's visibleObjects
+     // without releasing any allocated capacity.
+     frame_.reset();
+ 
+-    // One-time setup: allocate one PlayerView slot per possible house ID so
+-    // every slot can be addressed by index for the lifetime of the builder.
+-    if (frame_.playerViews.size() != static_cast<size_t>(NUM_HOUSES)) {
+-        frame_.playerViews.resize(NUM_HOUSES);
+-        for (auto i = 0; i < NUM_HOUSES; ++i)
+-            frame_.playerViews[static_cast<size_t>(i)].playerHouse = static_cast<HOUSETYPE>(i);
+-    }
+-
+     // Populate each active house's view with visibility-filtered object records.
+     game.for_each_house([&](const House& house) {
+         const auto houseIdx = static_cast<size_t>(static_cast<int>(house.getHouseID()));
+diff --git a/src/main.cpp b/src/main.cpp
+index 950ddde..11c3c41 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -280,6 +280,7 @@ bool run_game(int argc, char* argv[]) {
+             dune::globals::pFontManager = std::make_unique<FontManager>(typeface);
+ 
+             GUIStyle::setGUIStyle(std::make_unique<DuneStyle>(dune::globals::pFontManager.get()));
++            GUIStyle::getInstance().setLogicalHeight(settings.video.uiHeight);
+ 
+             update_display_scale(dune::globals::window.get());
+ 
+@@ -425,10 +426,6 @@ int main(int argc, char* argv[]) {
+ 
+     // global try/catch around everything
+     try {
+-        GlobalCleanup audio_cleanup{dune::globals::pAudioEngine};
+-        GlobalCleanup music_cleanup{dune::globals::musicPlayer};
+-        GlobalCleanup sound_cleanup{dune::globals::soundPlayer};
+-
+         // init fnkdat
+         { // Scope
+             auto [ok, tmp] = fnkdat(FNKDAT_INIT);
+@@ -466,6 +463,12 @@ int main(int argc, char* argv[]) {
+ 
+         SDL_handle sdl_handle{SDL_INIT_VIDEO};
+ 
++        // declared after sdl_handle so that, also when an exception unwinds, the audio objects are released before
++        // SDL_Quit() tears down the audio streams they use
++        GlobalCleanup audio_cleanup{dune::globals::pAudioEngine};
++        GlobalCleanup music_cleanup{dune::globals::musicPlayer};
++        GlobalCleanup sound_cleanup{dune::globals::soundPlayer};
++
+         const int compiledVersion = SDL_VERSION;
+         const int linkedVersion   = SDL_GetVersion();
+         sdl2::log_info("SDL runtime v{}.{}.{}",

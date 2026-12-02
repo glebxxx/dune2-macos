@@ -1,0 +1,142 @@
+#!/bin/bash
+# Super Dune II launcher.
+#
+# The game data (Super Dune II, a fan mod of Westwood's Dune II) is not shipped with the app. On the first start
+# it is downloaded from the Internet Archive, checked, and installed into the Dune Legacy data folder; then the
+# Dune Legacy engine is started. Only tools that come with macOS are used (curl, unzip, shasum, perl, osascript).
+#
+#   SuperDuneII --install-data   install (or repair) the game data without a dialog and exit
+
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+DATA="$HOME/Library/Application Support/Dune Legacy/data"
+STAMP="$DATA/.superdune2-data-v1"
+
+ARCHIVE="https://archive.org/download/SuperDune2"
+CLASSIC_ZIP="SuperDune2.zip"          # Super Dune II Classic: its campaign (SCENARIO)
+CLASSIC_SHA256="e6459ac22386f077d5c2e409bd4527edcd78023045f41f4def23d0bde4bc0b07"
+BASE_ZIP="SuperDune2-1994.zip"        # Super Dune 2 (1994): the remaining data in the standard Dune II layout
+BASE_SHA256="21456fe835b24466515d5dfd27894966d391fe27740b61143659cc58d81bb40b"
+BASE_PAKS="ATRE DUNE ENGLISH FINALE HARK INTRO INTROVOC MENTAT MERC ORDOS SOUND VOC"
+
+say() {
+    /usr/bin/osascript - "$1" "$2" <<'EOF' >/dev/null 2>&1
+on run argv
+    display dialog (item 1 of argv) with title "Super Dune II" buttons {(item 2 of argv)} default button 1 with icon caution
+end run
+EOF
+}
+
+ask_download() {
+    /usr/bin/osascript <<'EOF' 2>/dev/null
+display dialog "Super Dune II needs its game data (about 7 MB), which is downloaded once from the Internet Archive.
+
+Игре нужны данные Super Dune II (около 7 МБ): они один раз скачиваются с Internet Archive." with title "Super Dune II" buttons {"Quit", "Download"} default button "Download" cancel button "Quit" with icon note
+EOF
+}
+
+tmp=""
+
+fail() {
+    say "The game data could not be installed: $1
+
+Не удалось установить данные игры: $1" "OK"
+    exit 1
+}
+
+install_data() {
+    tmp="$(mktemp -d)" || fail "no temporary folder"
+    trap 'rm -rf "$tmp"' EXIT
+
+    local zip sum
+    for zip in "$CLASSIC_ZIP:$CLASSIC_SHA256" "$BASE_ZIP:$BASE_SHA256"; do
+        sum="${zip#*:}"
+        zip="${zip%%:*}"
+        /usr/bin/curl -fsSL --retry 3 --connect-timeout 20 -o "$tmp/$zip" "$ARCHIVE/$zip" \
+            || fail "download of $zip failed (check the Internet connection)"
+        [ "$(/usr/bin/shasum -a 256 "$tmp/$zip" | cut -d' ' -f1)" = "$sum" ] \
+            || fail "$zip has unexpected contents"
+    done
+
+    /usr/bin/unzip -qo "$tmp/$BASE_ZIP" -d "$tmp/base" || fail "cannot unpack $BASE_ZIP"
+    /usr/bin/unzip -qo "$tmp/$CLASSIC_ZIP" SCENARIO.SD2 -d "$tmp/classic" || fail "cannot unpack $CLASSIC_ZIP"
+
+    mkdir -p "$DATA" || fail "cannot create $DATA"
+
+    # the 1994 release names its files in mixed case; the engine wants e.g. INTROVOC.PAK
+    local pak src
+    for pak in $BASE_PAKS; do
+        src="$(find "$tmp/base" -maxdepth 1 -iname "$pak.PAK" | head -1)"
+        [ -n "$src" ] || fail "$pak.PAK is missing in $BASE_ZIP"
+        cp "$src" "$DATA/$pak.PAK" || fail "cannot write $pak.PAK"
+    done
+    cp "$tmp/classic/SCENARIO.SD2" "$DATA/SCENARIO.PAK" || fail "cannot write SCENARIO.PAK"
+
+    # The Classic missions and regions also go in as loose files, so they win over the engine's own re-creation
+    # of the Super Dune 2 campaign (OPENSD2.PAK). Units the original placed outside the playable area are moved
+    # onto it (the engine would drop them) and three duplicated buildings are removed.
+    /usr/bin/perl -e '
+        use strict;
+        my ($pak, $out) = @ARGV;
+        open(my $in, "<:raw", $pak) or die "open $pak\n";
+        my $d = do { local $/; <$in> };
+        my $first = unpack("V", substr($d, 0, 4));
+        my (@entries, $i);
+        for ($i = 0; $i + 4 <= $first; ) {
+            my $off = unpack("V", substr($d, $i, 4)); $i += 4;
+            my $end = index($d, "\0", $i);
+            last if $end < 0 || $end >= $first;   # past the last entry: no name ends inside the header
+            my $name = substr($d, $i, $end - $i); $i = $end + 1;
+            last if $name eq "";
+            push @entries, [$name, $off];
+        }
+        my %move = ("SCENF001" => [[38, 9, 73]], "SCENF002" => [[28, 117, 1071]], "SCENF003" => [[22, 4029, 3055]],
+                    "SCENF004" => [[38, 66, 1040]], "SCENM001" => [[36, 3985, 3025]], "SCENS001" => [[39, 24, 88]],
+                    "SCENF018" => [[40, 1023, 1022]], "SCENS017" => [[40, 1023, 1022]],
+                    "SCENM018" => [[29, 2623, 2622], [36, 2431, 2430]]);
+        my %drop = ("SCENF005" => ["ID009=Mercenary,Light Fctry,256,2863", "ID011=Mercenary,Spice Silo,256,2871"],
+                    "SCENS011" => ["ID006=Sardaukar,R-Turret,256,2619"]);
+        for my $k (0 .. $#entries) {
+            my ($name, $off) = @{$entries[$k]};
+            my $len = ($k < $#entries ? $entries[$k + 1][1] : length($d)) - $off;
+            my $ini = substr($d, $off, $len);
+            (my $base = uc $name) =~ s/\.INI$//;
+            for my $line (@{$drop{$base} // []}) {
+                $ini =~ s/^\Q$line\E\r?\n//m or die "$name: $line not found\n";
+            }
+            if (my $moves = $move{$base}) {
+                my $at = index(uc $ini, "[UNITS]");
+                die "$name: no [UNITS]\n" if $at < 0;
+                my $units = substr($ini, $at);
+                for my $m (@$moves) {
+                    my ($id, $from, $to) = @$m;
+                    my $tag = sprintf("ID%03d", $id);
+                    $units =~ s/^($tag=[^,\r\n]*,[^,\r\n]*,[^,\r\n]*,)$from,/$1$to,/m or die "$name: $tag not found\n";
+                }
+                substr($ini, $at) = $units;
+            }
+            open(my $w, ">:raw", "$out/$name") or die "write $name\n";
+            print $w $ini;
+            close $w;
+        }
+        print scalar(@entries), "\n";
+    ' "$tmp/classic/SCENARIO.SD2" "$DATA" > "$tmp/count" 2> "$tmp/err" || fail "$(cat "$tmp/err")"
+    [ "$(cat "$tmp/count")" = "69" ] || fail "unexpected Super Dune II Classic campaign"
+
+    touch "$STAMP"
+    rm -rf "$tmp"
+    trap - EXIT
+}
+
+if [ "${1:-}" = "--install-data" ]; then
+    install_data
+    exit 0
+fi
+
+if [ ! -f "$STAMP" ]; then
+    ask_download || exit 0
+    install_data
+fi
+
+exec "$HERE/dunelegacy" "$@"

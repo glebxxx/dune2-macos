@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Super Dune II</string>
+  <key>CFBundleDisplayName</key><string>Super Dune II</string>
+  <key>CFBundleIdentifier</key><string>org.dunelegacy.superdune2</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>SuperDuneII</string>
+  <key>CFBundleIconFile</key><string>dunelegacy.icns</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.strategy-games</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSHumanReadableCopyright</key><string>Dune Legacy engine: GPL-2.0-or-later. Game data is not included.</string>
+</dict>
+</plist>
